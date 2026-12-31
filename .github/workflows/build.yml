@@ -1,0 +1,313 @@
+name: Build Wild Garnet Kernel
+
+permissions:
+  contents: write
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: "Release Type"
+        type: choice
+        options:
+          - CI
+          - Pre-Release
+          - Release
+        default: CI
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Kernel
+        uses: actions/checkout@v7
+
+      - name: Free Disk Space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          rm_cmd: "rmz"
+          rmz_version: "3.2.0"
+          testing: false
+
+      - name: Setup Swap for LTO
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install Build Dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            clang lld llvm python3 zip unzip cpio \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          clang --version | head -1
+
+      - name: Setup KernelSU-Next (pershoot dev-susfs)
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/KernelSU-Next"
+
+          git clone --branch dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          cd KernelSU-Next
+
+          KSU_COMMIT="$(git rev-parse HEAD)"
+          KSU_BASE="$(git merge-base HEAD refs/remotes/origin/dev)"
+          KSU_VERSION=$((30000 + $(git rev-list --count "$KSU_BASE")))
+          KSU_TAG="$(git describe --tags --abbrev=0 "$KSU_BASE" 2>/dev/null || echo unknown)"
+
+          echo "KernelSU-Next commit: $KSU_COMMIT"
+          echo "KernelSU-Next base:   $KSU_BASE"
+          echo "KernelSU-Next version: $KSU_VERSION ($KSU_TAG)"
+
+          {
+            echo "KSU_COMMIT=$KSU_COMMIT"
+            echo "KSU_BASE=$KSU_BASE"
+            echo "KSU_VERSION=$KSU_VERSION"
+            echo "KSU_TAG=$KSU_TAG"
+          } >> "$GITHUB_ENV"
+
+          # Pin the version Kbuild reports (detached/shallow or safe.directory cases can fall back to 1).
+          if [ -f KernelSU-Next/kernel/Kbuild ] && ! grep -q '^# CI: deterministic KSU_VERSION' KernelSU-Next/kernel/Kbuild; then
+            {
+              echo
+              echo "# CI: deterministic KSU_VERSION"
+              echo "KSU_VERSION := $KSU_VERSION"
+              echo "KSU_VERSION_TAG := \"$KSU_TAG\""
+            } >> KernelSU-Next/kernel/Kbuild
+          fi
+          # Also pin Kbuild's no-git fallback so a safe.directory edge case cannot report 1.
+          if [ -f KernelSU-Next/kernel/Kbuild ]; then
+            sed -i "s/^KSU_VERSION_FALLBACK := 1$/KSU_VERSION_FALLBACK := $KSU_VERSION/" KernelSU-Next/kernel/Kbuild
+            sed -i "s/^KSU_VERSION_TAG_FALLBACK := v0\.0\.1$/KSU_VERSION_TAG_FALLBACK := \"$KSU_TAG\"/" KernelSU-Next/kernel/Kbuild
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # KernelSU-Next Kbuild can hard-error before defconfig is generated.
+          if [ -f KernelSU-Next/kernel/Kbuild ] && grep -q 'KernelSU requires either CONFIG_KPROBES' KernelSU-Next/kernel/Kbuild; then
+            sed -i 's/\$(error "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU_SUSFS=y")/\$(warning "KernelSU requires either CONFIG_KPROBES=y or CONFIG_KSU_SUSFS=y")/' KernelSU-Next/kernel/Kbuild
+          fi
+
+      - name: Apply SUSFS (gki-android12-5.10)
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/susfs4ksu"
+
+          git clone --branch gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          cd susfs4ksu
+
+          # pershoot KernelSU-Next (dev-susfs) compatibility picks
+          git fetch https://gitlab.com/pershoot/susfs4ksu.git \
+            6627c274ddd14271b6096fa2ff1f25ec35f63259 \
+            c316ca0a32138da8e7125a9d4e595231d183db31 \
+            5cd53c21cb6d28411e2cdc0ba324b9e8e4d8f682
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git cherry-pick 6627c274ddd14271b6096fa2ff1f25ec35f63259
+          git cherry-pick c316ca0a32138da8e7125a9d4e595231d183db31
+          git cherry-pick 5cd53c21cb6d28411e2cdc0ba324b9e8e4d8f682
+
+          SUSFS_COMMIT="$(git rev-parse HEAD)"
+          SUSFS_VERSION="$(grep -E '^#define SUSFS_VERSION' kernel_patches/include/linux/susfs.h | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          {
+            echo "SUSFS_COMMIT=$SUSFS_COMMIT"
+            echo "SUSFS_VERSION=$SUSFS_VERSION"
+          } >> "$GITHUB_ENV"
+          echo "SUSFS $SUSFS_VERSION @ $SUSFS_COMMIT"
+
+          cd "$GITHUB_WORKSPACE"
+          cp susfs4ksu/kernel_patches/fs/* fs/
+          cp susfs4ksu/kernel_patches/include/linux/* include/linux/
+          patch -p1 < susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch
+          test -z "$(find . -name '*.rej' -print -quit)"
+          test -f fs/susfs.c
+          test -f include/linux/susfs.h
+
+      - name: Configure Kernel
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          cat > .github/kernel.fragment <<'EOF'
+          # KernelSU + SUSFS (injected at build time; not stored in the kernel tree)
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          # Branding
+          CONFIG_LOCALVERSION="-Wild"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          EOF
+
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/vendor/parrot_GKI.config \
+            arch/arm64/configs/vendor/garnet_GKI.config \
+            arch/arm64/configs/vendor/custom.config \
+            arch/arm64/configs/vendor/debugfs.config \
+            .github/kernel.fragment
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+          grep -qx 'CONFIG_LOCALVERSION="-Wild"' out/.config
+          grep -qx '# CONFIG_LOCALVERSION_AUTO is not set' out/.config
+          echo "Kernel configured with KSU + SUSFS and -Wild branding"
+
+      - name: Build Kernel Image
+        working-directory: ${{ github.workspace }}
+        env:
+          KBUILD_BUILD_USER: build-user
+          KBUILD_BUILD_HOST: build-host
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__" Image 2>&1 | tee build.log
+          test -f out/arch/arm64/boot/Image
+          grep -qE -- "-- KernelSU-Next version( fallback)?: ${KSU_VERSION}" build.log
+          grep -a -q 'Linux version 5.10.240-Wild' out/arch/arm64/boot/Image
+          grep -a -q -i 'susfs' out/vmlinux
+          echo "Image size: $(stat -c%s out/arch/arm64/boot/Image) bytes"
+
+      - name: Package AnyKernel3
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch gki-2.0 https://github.com/WildKernels/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git
+          cp out/arch/arm64/boot/Image AnyKernel3/Image
+          sed -i 's/^kernel.string=.*/kernel.string=Wild Kernels for Redmi Note 13 Pro 5G (garnet) by TheWildJames aka Morgan Weedman/' AnyKernel3/anykernel.sh
+
+          ARTIFACT_NAME="WildKernels-garnet-5.10.240-Wild-KSUN-${KSU_VERSION}-SUSFS-${SUSFS_VERSION}"
+          FILE_NAME="${ARTIFACT_NAME}.zip"
+          {
+            echo "ARTIFACT_NAME=$ARTIFACT_NAME"
+            echo "FILE_NAME=$FILE_NAME"
+          } >> "$GITHUB_ENV"
+
+          (cd AnyKernel3 && zip -r -q -9 "../${FILE_NAME}" .)
+          sha256sum "$FILE_NAME" > "${FILE_NAME}.sha256"
+          unzip -l "$FILE_NAME" | grep -qE 'Image$'
+          ls -lh "$FILE_NAME"
+
+      - name: Fetch Matching KernelSU-Next Manager
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_ID=""
+          MANAGER_REPO=""
+          MANAGER_SHA=""
+
+          # Prefer a manager CI run for the exact kernel commit or its upstream
+          # KernelSU-Next merge base; fall back to the latest successful dev run.
+          for repo in KernelSU-Next/KernelSU-Next pershoot/KernelSU-Next; do
+            for sha in "$KSU_COMMIT" "$KSU_BASE"; do
+              id="$(gh api "repos/${repo}/actions/workflows/build-manager-ci.yml/runs?head_sha=${sha}&status=success&per_page=1" --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
+              if [ -n "$id" ]; then
+                RUN_ID="$id"
+                MANAGER_REPO="$repo"
+                MANAGER_SHA="$sha"
+                break 2
+              fi
+            done
+          done
+          if [ -z "$RUN_ID" ]; then
+            echo "No exact manager run found; using latest successful KernelSU-Next dev run"
+            read -r RUN_ID MANAGER_SHA < <(gh api 'repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs?branch=dev&status=success&per_page=1' --jq '.workflow_runs[0] | "\(.id) \(.head_sha)"')
+            MANAGER_REPO="KernelSU-Next/KernelSU-Next"
+          fi
+          echo "Manager run: $RUN_ID from $MANAGER_REPO @ $MANAGER_SHA"
+
+          AID="$(gh api "repos/${MANAGER_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "manager") | .id' | head -1)"
+          test -n "$AID"
+          gh api "repos/${MANAGER_REPO}/actions/artifacts/${AID}/zip" > manager.zip
+          rm -rf manager-apk
+          mkdir manager-apk
+          unzip -q manager.zip -d manager-apk
+          APK="$(find manager-apk -type f -name '*.apk' | head -1)"
+          test -n "$APK"
+          MANAGER_APK="KernelSU-Next-Manager-${KSU_VERSION}.apk"
+          cp "$APK" "$MANAGER_APK"
+          {
+            echo "MANAGER_RUN_ID=$RUN_ID"
+            echo "MANAGER_SHA=$MANAGER_SHA"
+            echo "MANAGER_APK=$MANAGER_APK"
+          } >> "$GITHUB_ENV"
+          ls -lh "$MANAGER_APK"
+
+      - name: Upload AnyKernel3 Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-AnyKernel3
+          path: AnyKernel3/**
+          compression-level: 9
+
+      - name: Upload Manager Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: KernelSU-Next-Manager-${{ env.KSU_VERSION }}.apk
+          path: KernelSU-Next-Manager-${{ env.KSU_VERSION }}.apk
+
+      - name: Create Release
+        if: inputs.release_type != 'CI'
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: |
+          set -euo pipefail
+          TAGS="$(gh api --paginate "repos/${{ github.repository }}/tags?per_page=100" --jq '.[].name' | grep -E '^r[0-9]+$' || true)"
+          MAX=0
+          for t in $TAGS; do
+            n="${t#r}"
+            if [ "$n" -gt "$MAX" ]; then MAX="$n"; fi
+          done
+          TAG="r$((MAX + 1))"
+          TITLE="Release $((MAX + 1))"
+
+          cat > release-notes.md <<EOF
+          Wild Kernels for Redmi Note 13 Pro 5G (garnet)
+
+          - Kernel: 5.10.240-Wild
+          - KernelSU-Next: ${KSU_TAG} (version ${KSU_VERSION}, commit \`${KSU_COMMIT}\`)
+          - SUSFS: ${SUSFS_VERSION} (commit \`${SUSFS_COMMIT}\`)
+          - Manager: \`${MANAGER_APK}\` (upstream commit \`${MANAGER_SHA}\`)
+
+          Flash the AnyKernel3 zip in a custom recovery.
+          EOF
+
+          args=(--title "$TITLE" --notes-file release-notes.md --target "${{ github.sha }}")
+          if [ "$RELEASE_TYPE" = "Pre-Release" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}" "$FILE_NAME" "$FILE_NAME.sha256" "$MANAGER_APK"
+          echo "Released $TAG with $FILE_NAME and $MANAGER_APK"
